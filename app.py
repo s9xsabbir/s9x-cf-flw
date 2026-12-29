@@ -77,20 +77,33 @@ def parse_res(data: bytes) -> bool:
 
 
 # ============================================================
-#  ACCOUNTS
+#  ACCOUNTS LOADER  (env var ACCOUNTS_JSON > file accounts.json)
 # ============================================================
 def load_accounts():
-    if not os.path.exists(ACCOUNTS_FILE):
-        print(f"[WARN] {ACCOUNTS_FILE} nahi mila")
-        return []
-    try:
-        with open(ACCOUNTS_FILE, "r") as f:
-            data = json.load(f)
-    except Exception as e:
-        print(f"[ERROR] {ACCOUNTS_FILE} parse fail: {e}")
-        return []
+    env_json = os.environ.get("ACCOUNTS_JSON")
+    if env_json:
+        try:
+            data = json.loads(env_json)
+        except Exception as e:
+            print(f"[ERROR] ACCOUNTS_JSON parse fail: {e}")
+            return []
+        source = "ENV ACCOUNTS_JSON"
+    else:
+        if not os.path.exists(ACCOUNTS_FILE):
+            print(f"[WARN] {ACCOUNTS_FILE} nahi mila aur ACCOUNTS_JSON env bhi nahi hai")
+            return []
+        try:
+            with open(ACCOUNTS_FILE, "r") as f:
+                data = json.load(f)
+        except Exception as e:
+            print(f"[ERROR] {ACCOUNTS_FILE} parse fail: {e}")
+            return []
+        source = ACCOUNTS_FILE
+
     if not isinstance(data, list):
+        print(f"[ERROR] {source} list hona chahiye")
         return []
+
     accounts = []
     for item in data:
         if not isinstance(item, dict):
@@ -102,7 +115,7 @@ def load_accounts():
             "password": str(item["password"]).strip(),
             "region": str(item.get("region", "bd")).strip().lower() or "bd",
         })
-    print(f"[INFO] {len(accounts)} accounts loaded")
+    print(f"[INFO] {len(accounts)} accounts loaded from {source}")
     return accounts
 
 
@@ -118,7 +131,6 @@ async def login_account_with_retry(uid, password, tag, semaphore):
                 ok = await sess.login()
                 if ok:
                     return sess
-                # login fail — agar rate limit hai toh backoff
                 if attempt < MAX_RETRIES:
                     delay = BACKOFF_BASE * (2 ** (attempt - 1))
                     print(f"[RETRY] {tag} attempt {attempt} failed, wait {delay}s")
@@ -150,7 +162,6 @@ async def run_follows_for_accounts(target_id, accounts, desired, max_workers, ac
     for i, acc in enumerate(accounts):
         tag = f"{acc['uid']}@{acc['region']}"
         login_tasks.append(login_account_with_retry(acc["uid"], acc["password"], tag, semaphore))
-        # stagger — har account ke beech delay
         if i < len(accounts) - 1:
             await asyncio.sleep(LOGIN_STAGGER_SEC)
 
@@ -410,7 +421,7 @@ def action_endpoint(action):
         accounts = [a for a in accounts if a["region"] == region_filter.lower()]
 
     if not accounts:
-        return jsonify({"error": f"No accounts in {ACCOUNTS_FILE}"}), 404
+        return jsonify({"error": f"No accounts in {ACCOUNTS_FILE} / ACCOUNTS_JSON"}), 404
 
     max_workers = min(max_workers, len(accounts))
 
@@ -435,4 +446,5 @@ def health():
 
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=False)
+    port = int(os.environ.get('PORT', 5000))
+    app.run(host='0.0.0.0', port=port, debug=False)
