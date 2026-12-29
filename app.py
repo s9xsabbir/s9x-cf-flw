@@ -127,15 +127,18 @@ async def login_account_with_retry(uid, password, tag, semaphore):
     async with semaphore:
         for attempt in range(1, MAX_RETRIES + 1):
             try:
+                print(f"[LOGIN] {tag} attempt {attempt} start")
                 sess = LoginSession(uid=uid, password=password, tag=tag)
                 ok = await sess.login()
                 if ok:
+                    print(f"[LOGIN] {tag} SUCCESS")
                     return sess
                 if attempt < MAX_RETRIES:
                     delay = BACKOFF_BASE * (2 ** (attempt - 1))
                     print(f"[RETRY] {tag} attempt {attempt} failed, wait {delay}s")
                     await asyncio.sleep(delay)
                     continue
+                print(f"[LOGIN] {tag} FAILED after {MAX_RETRIES} attempts")
                 return None
             except Exception as e:
                 err = str(e).lower()
@@ -155,6 +158,7 @@ async def run_follows_for_accounts(target_id, accounts, desired, max_workers, ac
     action: 'follow' ya 'unfollow'
     """
     endpoint = "/Follow" if action == "follow" else UNFOLLOW_ENDPOINT
+    print(f"[RUN] action={action} target={target_id} desired={desired} accounts={len(accounts)} workers={max_workers}")
 
     # 1) Staggered + semaphore login
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_LOGINS)
@@ -184,7 +188,10 @@ async def run_follows_for_accounts(target_id, accounts, desired, max_workers, ac
                 "session": sess,
             })
 
+    print(f"[DEBUG] valid={len(valid)} failed_logins={len(accounts)-len(valid)} desired={desired}")
+
     if not valid:
+        print(f"[RUN] No valid sessions — aborting {action}")
         return 0, len(accounts), details
 
     # 2) Follow/Unfollow parallel
@@ -209,12 +216,17 @@ async def run_follows_for_accounts(target_id, accounts, desired, max_workers, ac
             "Content-Type": "application/x-www-form-urlencoded",
             "X-Unity-Version": "2018.4.12f1",
         }
+        print(f"[WORKER] uid={item['uid']} -> POST {url}")
         try:
             resp = requests.post(url, headers=headers, data=encrypted, timeout=20)
         except Exception as e:
+            print(f"[WORKER] uid={item['uid']} NETWORK ERR: {e}")
             return item["uid"], False, f"Network: {e}"
+        print(f"[WORKER] uid={item['uid']} status={resp.status_code} len={len(resp.content)}")
         if resp.status_code != 200:
+            print(f"[WORKER] uid={item['uid']} BODY={resp.content[:80].hex()}")
             return item["uid"], False, f"HTTP {resp.status_code}"
+        print(f"[RAW] uid={item['uid']} body={resp.content[:80].hex()}")
         ok = parse_res(resp.content)
         return item["uid"], ok, "Success" if ok else "Rejected"
 
@@ -244,6 +256,8 @@ async def run_follows_for_accounts(target_id, accounts, desired, max_workers, ac
                     details.append({"uid": uid, "status": "failed", "message": msg})
             if stop_event.is_set():
                 break
+
+    print(f"[RUN] DONE action={action} success={success} failed={failed}")
 
     # 3) Sessions band
     for v in valid:
@@ -359,12 +373,14 @@ HTML_PAGE = r"""
     if (!targets || targets < 1) { setStatus("Targets 1+ hona chahiye.", "err"); return; }
 
     btn.disabled = true;
-    setStatus('<span class="spinner"></span>Processing...', "");
+    setStatus('<span class="spinner"></span>Processing... (log dekho Render dashboard e)', "");
 
     try {
       const url = `/api/${action}?uid=${encodeURIComponent(uid)}&region=${encodeURIComponent(region)}&targets=${targets}`;
+      console.log("[CLIENT] Calling:", url);
       const resp = await fetch(url);
       const data = await resp.json().catch(() => ({}));
+      console.log("[CLIENT] Response:", resp.status, data);
 
       if (!resp.ok) { setStatus("Error: " + (data.error || resp.status), "err"); return; }
 
@@ -372,6 +388,7 @@ HTML_PAGE = r"""
       const tried = data.accounts_tried ?? 0;
       setStatus(`✔ Success: ${ok} / ${tried} accounts`, "ok");
     } catch (e) {
+      console.error("[CLIENT] fetch error:", e);
       setStatus("Network error: " + e.message, "err");
     } finally {
       btn.disabled = false;
@@ -389,12 +406,16 @@ HTML_PAGE = r"""
 # ============================================================
 @app.route('/')
 def index():
+    print(f"[HTTP] GET / from {request.remote_addr}")
     return Response(HTML_PAGE, mimetype='text/html')
 
 
 @app.route('/api/<action>', methods=['GET'])
 def action_endpoint(action):
+    print(f"[API] hit action={action} args={request.args} ip={request.remote_addr}")
+
     if action not in ("follow", "unfollow"):
+        print(f"[API] invalid action={action}")
         return jsonify({"error": "action must be follow or unfollow"}), 400
 
     targets_str = request.args.get('targets')
@@ -402,6 +423,7 @@ def action_endpoint(action):
     region_filter = request.args.get('region')
 
     if not targets_str:
+        print("[API] missing targets")
         return jsonify({"error": "Missing targets"}), 400
 
     try:
@@ -411,23 +433,38 @@ def action_endpoint(action):
         if desired <= 0 or max_workers <= 0:
             raise ValueError
     except ValueError:
+        print("[API] invalid params")
         return jsonify({"error": "uid, targets, threads positive integers"}), 400
 
     if target_id <= 0:
+        print("[API] uid required")
         return jsonify({"error": "uid required"}), 400
+
+    print(f"[API] params OK: uid={target_id} desired={desired} threads={max_workers} region={region_filter}")
 
     accounts = load_accounts()
     if region_filter:
         accounts = [a for a in accounts if a["region"] == region_filter.lower()]
 
+    print(f"[API] accounts after region filter: {len(accounts)}")
+
     if not accounts:
+        print("[API] no accounts")
         return jsonify({"error": f"No accounts in {ACCOUNTS_FILE} / ACCOUNTS_JSON"}), 404
 
     max_workers = min(max_workers, len(accounts))
 
-    success, failed, details = asyncio.run(
-        run_follows_for_accounts(target_id, accounts, desired, max_workers, action=action)
-    )
+    try:
+        success, failed, details = asyncio.run(
+            run_follows_for_accounts(target_id, accounts, desired, max_workers, action=action)
+        )
+    except Exception as e:
+        print(f"[API] EXCEPTION in run: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+    print(f"[API] returning success={success} failed={failed} details={len(details)}")
 
     return jsonify({
         "action": action,
